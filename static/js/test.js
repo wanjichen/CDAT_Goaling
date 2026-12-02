@@ -234,6 +234,35 @@ function parseTestNumber(raw) {
   return Number.isNaN(n) ? 0 : n;
 }
 
+function calculateUniqueTestCommitTotals(rows) {
+  const groups = new Map();
+
+  rows.forEach(row => {
+    const prodgroup3 = (row.getAttribute('data-group') ||
+      getTestCellValue(row.querySelector('td[data-col="prodgroup3"]'), false)).trim();
+    const dlcp = getTestCellValue(row.querySelector('td[data-col="dlcp"]'), false);
+    const commit1 = parseTestNumber(getTestCellValue(row.querySelector('td[data-col="commit1"]'), false));
+    const commit2 = parseTestNumber(getTestCellValue(row.querySelector('td[data-col="commit2"]'), false));
+
+    if (!groups.has(prodgroup3)) groups.set(prodgroup3, new Map());
+    const commitments = groups.get(prodgroup3);
+    const existing = commitments.get(dlcp);
+    commitments.set(dlcp, {
+      commit1: existing ? Math.max(existing.commit1, commit1) : commit1,
+      commit2: existing ? Math.max(existing.commit2, commit2) : commit2
+    });
+  });
+
+  const totals = { commit1: 0, commit2: 0 };
+  groups.forEach(commitments => {
+    commitments.forEach(values => {
+      totals.commit1 += values.commit1;
+      totals.commit2 += values.commit2;
+    });
+  });
+  return totals;
+}
+
 function clamp(n, min, max) {
   return Math.min(max, Math.max(min, n));
 }
@@ -355,16 +384,27 @@ function updateQps1Warnings() {
   });
 }
 
+function formatTestGoal(value) {
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
 function setTotalText(id, value) {
   const el = document.getElementById(id);
   if (!el) return;
-  const ONE_DECIMAL_IDS = ['test-total-tr', 'test-total-link_cell_qty', 'test-total-capacity', 'test-total-goal', 'test-total-output'];
+  if (id === 'test-total-goal') {
+    el.textContent = value === 0 ? '' : formatTestGoal(value);
+    return;
+  }
+  const ONE_DECIMAL_IDS = ['test-total-tr', 'test-total-link_cell_qty', 'test-total-capacity', 'test-total-output'];
   const decimals = ONE_DECIMAL_IDS.includes(id) ? 1 : 3;
   el.textContent = value === 0 ? '' : String(Number(value.toFixed(decimals)));
 }
 
 function calculateTestTotals() {
   const rows = getTestDataRows();
+  const page = getCurrentTestPageFromUrl();
+  const deduplicateCommits = page === 'HDMx' || page === 'STHI';
+  const commitRows = [];
 
   let totalShiftStartWip = 0;
   let totalSfgiWip = 0;
@@ -397,8 +437,12 @@ function calculateTestTotals() {
     totalShiftStartWip += getVal('shift_start_wip');
     totalSfgiWip += getVal('sfgi_wip');
     totalStartWipOnhold += getVal('start_wip_onhold');
-    totalCommit1 += getVal('commit1');
-    totalCommit2 += getVal('commit2');
+    if (deduplicateCommits) {
+      commitRows.push(row);
+    } else {
+      totalCommit1 += getVal('commit1');
+      totalCommit2 += getVal('commit2');
+    }
     totalQps1 += getVal('qps1');
     totalMor += getVal('mor');
     totalTr += getVal('tr');
@@ -413,6 +457,12 @@ function calculateTestTotals() {
 
     totalOutput += getVal('output');
   });
+
+  if (deduplicateCommits) {
+    const commitTotals = calculateUniqueTestCommitTotals(commitRows);
+    totalCommit1 = commitTotals.commit1;
+    totalCommit2 = commitTotals.commit2;
+  }
 
   setTotalText('test-total-shift_start_wip', totalShiftStartWip);
   setTotalText('test-total-sfgi_wip', totalSfgiWip);
@@ -736,7 +786,7 @@ async function saveTestRowInternal(row, type, options = {}) {
       const goalInput = row.querySelector('.goal-input');
       // Sync from server (supports fallback-to-original behavior when input is blank).
       if (data && typeof data.goal !== 'undefined') {
-        goalInput.value = (data.goal === null || data.goal === undefined) ? '' : String(data.goal);
+        goalInput.value = data.goal === null ? '' : formatTestGoal(Number(data.goal));
       }
       goalInput.setAttribute('data-original', goalInput.value);
       setInputDirtyState(goalInput, false);
@@ -805,6 +855,44 @@ async function saveTestRowInternal(row, type, options = {}) {
 }
 
 // --- Row deletion (soft-delete) ---
+async function confirmDeleteTestGroup(btnEl, headerRow, prodgroup3) {
+  const childRows = getTestDataRows().filter(row =>
+    row.classList.contains('child-row') && row.getAttribute('data-group') === prodgroup3
+  );
+  const id = childRows[0]?.getAttribute('data-id');
+  if (!id) {
+    showToast('Cannot delete group: row ID is missing.', 'error');
+    return;
+  }
+  const msg = `Delete all rows for Prodgroup3: ${prodgroup3}?\n\nAll DLCP rows in this group will be deleted.`;
+  if (!window.confirm(msg)) return;
+
+  btnEl.disabled = true;
+  try {
+    const res = await fetch(apiUrl('/api/test/delete-group'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id })
+    });
+    const raw = await res.text();
+    let data;
+    try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+    if (!res.ok || !data || data.status !== 'success') {
+      const message = (data && data.message) ? data.message : (raw ? raw.slice(0, 240) : `HTTP ${res.status}`);
+      throw new Error(message);
+    }
+
+    headerRow.remove();
+    childRows.forEach(row => row.remove());
+    calculateTestTotals();
+    showToast('Group deleted.', 'success');
+  } catch (e) {
+    showToast(String(e.message || e), 'error');
+  } finally {
+    btnEl.disabled = false;
+  }
+}
+
 window.confirmDeleteTestRow = async function confirmDeleteTestRow(btnEl) {
   const row = btnEl && btnEl.closest ? btnEl.closest('tr') : null;
   const id = row ? row.getAttribute('data-id') : null;
@@ -834,6 +922,7 @@ window.confirmDeleteTestRow = async function confirmDeleteTestRow(btnEl) {
     }
 
     row.remove();
+    refreshGroupHeaderIfNeeded(row);
     calculateTestTotals();
     showToast('Row deleted.', 'success');
   } catch (e) {

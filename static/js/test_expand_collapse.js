@@ -99,6 +99,16 @@ function createGroupHeaderRow(prodgroup3, childRows, isExpanded) {
     } else if (index === 1) {
       // Second cell: Show count of DLCPs
       headerCell.textContent = `(${childRows.length} ${childRows.length === 1 ? 'row' : 'rows'})`;
+    } else if (dataCol === 'actions') {
+      const deleteButton = cell.querySelector('.btn-delete').cloneNode(true);
+      deleteButton.removeAttribute('onclick');
+      deleteButton.title = `Delete all rows for ${prodgroup3}`;
+      deleteButton.setAttribute('aria-label', deleteButton.title);
+      deleteButton.addEventListener('click', event => {
+        event.stopPropagation();
+        confirmDeleteTestGroup(deleteButton, headerRow, prodgroup3);
+      });
+      headerCell.appendChild(deleteButton);
     } else if (dataCol === 'progress') {
       // Progress column: Calculate aggregated progress (output / goal)
       const goal = aggregatedData.goal || 0;
@@ -117,7 +127,9 @@ function createGroupHeaderRow(prodgroup3, childRows, isExpanded) {
       // Show aggregated values for specific columns
       const span = document.createElement('span');
       span.className = 'summary-value';
-      span.textContent = formatNumber(aggregatedData[dataCol]);
+      span.textContent = dataCol === 'goal'
+        ? formatTestGoal(aggregatedData[dataCol])
+        : formatNumber(aggregatedData[dataCol]);
       headerCell.appendChild(span);
     } else {
       // Empty cell for other columns
@@ -190,7 +202,7 @@ function calculateAggregatedData(childRows) {
   childRows.forEach(row => {
     Object.keys(aggregated).forEach(col => {
       // Skip STG1 and STG2 as they're already set
-      if (col === 'stg1' || col === 'stg2') return;
+      if (col === 'stg1' || col === 'stg2' || col === 'commit1' || col === 'commit2') return;
       
       const cell = row.querySelector(`td[data-col="${col}"]`);
       if (cell) {
@@ -203,16 +215,14 @@ function calculateAggregatedData(childRows) {
           value = parseFloat(cell.textContent) || 0;
         }
         
-        // Commit1 and Commit2 should be aggregated as MAX across the group,
-        // not summed like the other columns.
-        if (col === 'commit1' || col === 'commit2') {
-          aggregated[col] = Math.max(aggregated[col], value);
-        } else {
-          aggregated[col] += value;
-        }
+        aggregated[col] += value;
       }
     });
   });
+
+  const commitTotals = calculateUniqueTestCommitTotals(childRows);
+  aggregated.commit1 = commitTotals.commit1;
+  aggregated.commit2 = commitTotals.commit2;
   
   return aggregated;
 }
@@ -291,27 +301,7 @@ function drawGroupHeaderProgressBars() {
     const output = parseFloat(progressCell.getAttribute('data-output')) || 0;
     const progressPercent = parseFloat(progressCell.getAttribute('data-progress')) || 0;
     
-    // Create progress bar structure if it doesn't exist
-    if (!progressCell.querySelector('.progress-wrap')) {
-      const wrap = document.createElement('div');
-      wrap.className = 'progress-wrap';
-      
-      const track = document.createElement('div');
-      track.className = 'progress-track';
-      
-      const fill = document.createElement('div');
-      fill.className = 'progress-fill';
-      
-      track.appendChild(fill);
-      wrap.appendChild(track);
-      
-      const label = document.createElement('div');
-      label.className = 'progress-label';
-      
-      progressCell.innerHTML = '';
-      progressCell.appendChild(wrap);
-      progressCell.appendChild(label);
-    }
+    ensureProgressCell(progressCell);
     
     // Update progress bar
     const fill = progressCell.querySelector('.progress-fill');
@@ -354,7 +344,15 @@ function updateGroupHeaderRow(prodgroup3) {
   if (!headerRow) return;
 
   const childRows = Array.from(document.querySelectorAll(`tr.child-row[data-group="${prodgroup3}"]`));
-  if (childRows.length === 0) return;
+  if (childRows.length === 0) {
+    headerRow.remove();
+    return;
+  }
+
+  const countCell = headerRow.querySelector('td[data-col="operation"]');
+  if (countCell) {
+    countCell.textContent = `(${childRows.length} ${childRows.length === 1 ? 'row' : 'rows'})`;
+  }
 
   const aggregatedData = calculateAggregatedData(childRows);
 
@@ -384,7 +382,9 @@ function updateGroupHeaderRow(prodgroup3) {
         headerCell.innerHTML = '';
         headerCell.appendChild(span);
       }
-      span.textContent = formatNumber(aggregatedData[dataCol]);
+      span.textContent = dataCol === 'goal'
+        ? formatTestGoal(aggregatedData[dataCol])
+        : formatNumber(aggregatedData[dataCol]);
     }
   });
 

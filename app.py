@@ -352,6 +352,16 @@ def shared_sspec_home():
             return None
         return f if math.isfinite(f) else None
 
+    def _normalize_operation(value):
+        s = (value or '').strip()
+        try:
+            operation_number = float(s)
+        except (TypeError, ValueError):
+            return s
+        if math.isfinite(operation_number) and operation_number.is_integer():
+            return str(int(operation_number))
+        return s
+
     if os.path.exists(csv_path):
         try:
             last_refresh_at = datetime.fromtimestamp(
@@ -370,6 +380,8 @@ def shared_sspec_home():
                     row = dict(raw_row)
                     if (row.get('prodgroup3') or '').strip() not in selected_pg3_members_set:
                         continue
+                    row['operation'] = _normalize_operation(
+                        row.get('operation'))
                     for col in numeric_cols:
                         row[col] = _to_float_or_none(row.get(col))
                     rows.append(row)
@@ -861,6 +873,7 @@ def download_goal_output():
         TestReport.module,
         TestReport.prodgroup3,
         db.literal(None).label('entity'),
+        TestReport.dlcp,
         TestReport.goal.label('total_goal'),
         TestReport.output.label('total_output'),
         TestReport.qps1.label('total_qps1'),
@@ -883,6 +896,7 @@ def download_goal_output():
             'module': row.module or '',
             'prodgroup3': row.prodgroup3 or '',
             'entity': row.entity or '',
+            'dlcp': '',
             'goal': goal,
             'output': output,
             'qps1': qps1,
@@ -904,6 +918,7 @@ def download_goal_output():
             'module': row.module or '',
             'prodgroup3': row.prodgroup3 or '',
             'entity': '',
+            'dlcp': (row.dlcp or '') if row.module in ('HDMx', 'STHI') else '',
             'goal': goal,
             'output': output,
             'qps1': qps1,
@@ -922,7 +937,7 @@ def download_goal_output():
 
     # Write header
     writer.writerow(['Shift', 'Module', 'Prodgroup3',
-                    'Entity', 'Goal', 'Output', 'QPS1', 'QPS2', 'Achievement %'])
+                    'Entity', 'DLCP', 'Goal', 'Output', 'QPS1', 'QPS2', 'Achievement %'])
 
     # Helper function to format numbers: integer if whole, else 3 decimals
     def format_number(val):
@@ -949,6 +964,7 @@ def download_goal_output():
             row['module'],
             row['prodgroup3'],
             row['entity'],
+            row['dlcp'],
             format_number(row['goal']),
             format_number(row['output']),
             format_number(row['qps1']),
@@ -3167,6 +3183,52 @@ def test_delete_row():
             sync_mark_goal(year, shift, prodgroup3, user)
 
         return json_success(id=old.id, deleted_by=user)
+    except Exception as e:
+        db.session.rollback()
+        return json_error(str(e))
+
+
+@app.route('/api/test/delete-group', methods=['POST'])
+def test_delete_group():
+    """Soft-delete all rows for a test-module Prodgroup3 in the selected shift."""
+    data = get_request_payload()
+    try:
+        row_id = int(data.get('id'))
+    except (TypeError, ValueError):
+        return json_error('Invalid id', 400)
+
+    anchor = db.session.get(TestReport, row_id)
+    if not anchor or anchor.is_deleted:
+        return json_error('Record not found', 404)
+    if anchor.module not in ('STHI', 'HDMx') or not (anchor.prodgroup3 or '').strip():
+        return json_error('Invalid group', 400)
+
+    current_shift = get_current_shift_from_calendar()
+    if current_shift and anchor.shift and str(anchor.shift).strip() != str(current_shift).strip():
+        return json_error('Delete is only allowed for the current shift', 403)
+
+    try:
+        rows = db.session.query(TestReport).filter(
+            TestReport.shift == anchor.shift,
+            TestReport.module == anchor.module,
+            db.func.trim(TestReport.prodgroup3) == anchor.prodgroup3.strip(),
+            (TestReport.is_deleted.is_(None)) | (TestReport.is_deleted.is_(False))
+        ).all()
+        contexts = {(row.year, row.shift, row.prodgroup3) for row in rows}
+        module = anchor.module
+        for row in rows:
+            row.is_deleted = True
+        db.session.commit()
+
+        user = get_current_user()
+        for year, shift, prodgroup3 in contexts:
+            if module == 'HDMx':
+                sync_phvi_goal(year, shift, prodgroup3, user)
+                sync_olb_goal(year, shift, prodgroup3, user)
+            else:
+                sync_mark_goal(year, shift, prodgroup3, user)
+
+        return json_success(deleted_count=len(rows), deleted_by=user)
     except Exception as e:
         db.session.rollback()
         return json_error(str(e))
